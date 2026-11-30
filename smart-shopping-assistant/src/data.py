@@ -36,6 +36,17 @@ def normalize_fa(value) -> str:
     text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
     return re.sub(r"\s+", " ", text).strip()
 
+
+def normalize_fa_series(values: pd.Series) -> pd.Series:
+    """Vectorized equivalent of normalize_fa for large catalog/review columns."""
+    result = values.astype("string").fillna("")
+    result = result.str.normalize("NFKC").str.translate(PERSIAN_TRANSLATION).str.lower()
+    result = result.str.replace(r"[\u064B-\u065F\u0670]", "", regex=True)
+    result = result.str.replace("\u200c", " ", regex=False)
+    result = result.str.replace(r"[^\w\s]", " ", regex=True)
+    result = result.str.replace(r"\s+", " ", regex=True).str.strip()
+    return result
+
 def parse_list_cell(value) -> list[str]:
     if value is None or (not isinstance(value, (list, tuple)) and pd.isna(value)):
         return []
@@ -63,18 +74,47 @@ def normalize_recommendation(value) -> str:
         return "no_idea"
     return "unknown"
 
-def prepare_data(reviews: pd.DataFrame, products: pd.DataFrame | None = None) -> pd.DataFrame:
-    """Validate, deduplicate and enrich reviews; optional nulls never drop a row."""
+def normalize_recommendation_series(values: pd.Series) -> pd.Series:
+    """Vectorized recommendation-status normalization for multi-million-row CSVs."""
+    normalized = normalize_fa_series(values).str.replace(" ", "_", regex=False)
+    mapping = {
+        "recommended": "recommended", "recommend": "recommended", "yes": "recommended", "1": "recommended",
+        "پیشنهاد_میکنم": "recommended", "پیشنهاد_می_کنم": "recommended",
+        "پیشنهاد_میشود": "recommended", "پیشنهاد_میکند": "recommended",
+        "not_recommended": "not_recommended", "not-recommended": "not_recommended",
+        "no": "not_recommended", "0": "not_recommended", "پیشنهاد_نمیکنم": "not_recommended",
+        "پیشنهاد_نمی_کنم": "not_recommended", "عدم_پیشنهاد": "not_recommended",
+        "پیشنهاد_نمی_شود": "not_recommended",
+        "no_idea": "no_idea", "no_opinion": "no_idea", "نظری_ندارم": "no_idea",
+        "مطمئن_نیستم": "no_idea", "بی_نظر": "no_idea", "نظری_ندارد": "no_idea",
+    }
+    return normalized.map(mapping).fillna("unknown")
+
+
+def prepare_data(
+    reviews: pd.DataFrame,
+    products: pd.DataFrame | None = None,
+    *,
+    parse_lists: bool = True,
+    build_search_text: bool = True,
+    copy: bool = True,
+) -> pd.DataFrame:
+    """Validate reviews. Expensive text/list features can be deferred until a product is queried.
+
+    ``products`` is optional for backward compatibility. For large catalogs, keep the
+    product table separate and pass it to ``create_agent`` instead of repeating product
+    metadata on every review row.
+    """
     missing = REVIEW_REQUIRED - set(reviews.columns)
     if missing:
         raise ValueError(f"ستون‌های ضروری فایل نظرات موجود نیستند: {sorted(missing)}")
-    df = reviews.copy()
+    df = reviews.copy() if copy else reviews
     for col in OPTIONAL_REVIEW_TEXT:
         if col not in df:
             df[col] = ""
     df["id"] = pd.to_numeric(df["id"], errors="coerce")
     df["product_id"] = pd.to_numeric(df["product_id"], errors="coerce")
-    df = df.dropna(subset=["id", "product_id"]).drop_duplicates("id", keep="first").copy()
+    df = df.dropna(subset=["id", "product_id"]).drop_duplicates("id", keep="first")
     df["id"] = df["id"].astype("int64")
     df["product_id"] = df["product_id"].astype("int64")
     if "rate" not in df:
@@ -82,15 +122,23 @@ def prepare_data(reviews: pd.DataFrame, products: pd.DataFrame | None = None) ->
     df["rate"] = pd.to_numeric(df["rate"], errors="coerce")
     df.loc[~df["rate"].between(0, 5), "rate"] = np.nan
     for col in OPTIONAL_REVIEW_TEXT:
-        df[col] = df[col].fillna("").astype(str)
-    df["advantages_list"] = df["advantages"].apply(parse_list_cell)
-    df["disadvantages_list"] = df["disadvantages"].apply(parse_list_cell)
-    df["advantages_text"] = df["advantages_list"].apply(" ".join)
-    df["disadvantages_text"] = df["disadvantages_list"].apply(" ".join)
-    df["search_text"] = (df["title"] + " " + df["body"] + " " + df["advantages_text"] + " " + df["disadvantages_text"]).map(normalize_fa)
+        df[col] = df[col].fillna("").astype("string")
+    if parse_lists:
+        df["advantages_list"] = df["advantages"].apply(parse_list_cell)
+        df["disadvantages_list"] = df["disadvantages"].apply(parse_list_cell)
+        df["advantages_text"] = df["advantages_list"].apply(" ".join)
+        df["disadvantages_text"] = df["disadvantages_list"].apply(" ".join)
+
+    if build_search_text:
+        advantages_text = df.get("advantages_text", df["advantages"].fillna("").astype(str))
+        disadvantages_text = df.get("disadvantages_text", df["disadvantages"].fillna("").astype(str))
+        df["search_text"] = (
+            df["title"] + " " + df["body"] + " " +
+            advantages_text.astype(str) + " " + disadvantages_text.astype(str)
+        ).map(normalize_fa)
     if "recommendation_status" not in df:
         df["recommendation_status"] = ""
-    df["recommendation_normalized"] = df["recommendation_status"].map(normalize_recommendation)
+    df["recommendation_normalized"] = normalize_recommendation_series(df["recommendation_status"])
     if products is not None:
         if "id" not in products:
             raise ValueError("فایل محصولات باید ستون id داشته باشد.")
