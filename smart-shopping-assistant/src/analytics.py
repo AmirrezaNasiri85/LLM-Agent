@@ -200,7 +200,7 @@ def resolve_category_matches(
 
     if not available_cols:
         raise ValueError(
-            "ستون‌های Category1 و Category2 در دیتاست پیدا نشدند."
+            "اطلاعات دسته‌بندی موجود نیست؛ فایل محصولات باید ستون Category1 یا Category2 را فراهم کند."
         )
 
     normalized_query = _normalize(query)
